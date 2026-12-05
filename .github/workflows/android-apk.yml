@@ -1,5 +1,5 @@
 
-name: Build Android APK
+name: Build THE LAST BLOSSOM APK
 
 on:
   workflow_dispatch:
@@ -12,14 +12,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-build
+  group: last-blossom-android
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build THE LAST BLOSSOM APK
+    name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
+    env:
+      GODOT_VERSION: 4.4.1
+      ANDROID_COMPILE_SDK: "35"
+      ANDROID_BUILD_TOOLS: "35.0.0"
 
     steps:
       - name: Checkout repository
@@ -31,149 +36,178 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Locate Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK" ]; then
+            echo "ERROR: Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          echo "Android SDK located at: $SDK"
+          ls -la "$SDK"
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
 
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager | head -n 1)"
+          SDK="$ANDROID_HOME"
+
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: Android sdkmanager was not found."
+            echo "ERROR: sdkmanager not found in Android SDK."
             exit 1
           fi
 
-          yes | "$SDKMANAGER" --licenses || true
+          echo "Using: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
 
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          test -d "$SDK/platform-tools"
+          test -d "$SDK/platforms/android-35"
+          test -d "$SDK/build-tools/35.0.0"
 
-      - name: Verify Android SDK and start ADB
+      - name: Verify Java and Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
-          adb version
-          adb start-server
-          adb devices
-
-          test -d "$ANDROID_HOME/platform-tools"
-          test -d "$ANDROID_HOME/platforms/android-35"
-          test -d "$ANDROID_HOME/build-tools/35.0.0"
-
           java -version
+          javac -version
 
-      - name: Download Godot 4.4.1
+          "$ANDROID_HOME/platform-tools/adb" version
+
+          echo "Android SDK verification successful."
+
+      - name: Download Godot
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$HOME/godot"
 
-          curl -fL \
-            "https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip" \
+          curl -fL --retry 3 \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" \
             -o "$HOME/godot/godot.zip"
 
           unzip -q "$HOME/godot/godot.zip" -d "$HOME/godot"
 
-          chmod +x "$HOME/godot/Godot_v4.4.1-stable_linux.x86_64"
+          chmod +x "$HOME/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64"
 
-          echo "$HOME/godot" >> "$GITHUB_PATH"
+          echo "GODOT_BIN=$HOME/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> "$GITHUB_ENV"
 
-      - name: Install Godot Android export templates
+      - name: Install Godot export templates
         shell: bash
         run: |
           set -euo pipefail
 
-          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.4.1.stable"
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
 
           mkdir -p "$TEMPLATE_DIR"
           mkdir -p "$HOME/godot/templates"
 
-          curl -fL \
-            "https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_export_templates.tpz" \
+          curl -fL --retry 3 \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" \
             -o "$HOME/godot/templates/templates.tpz"
 
           unzip -q "$HOME/godot/templates/templates.tpz" \
             -d "$HOME/godot/templates/extracted"
 
-          if [ -d "$HOME/godot/templates/extracted/templates" ]; then
-            cp -a "$HOME/godot/templates/extracted/templates/." "$TEMPLATE_DIR/"
-          else
-            cp -a "$HOME/godot/templates/extracted/." "$TEMPLATE_DIR/"
+          TEMPLATE_SOURCE="$HOME/godot/templates/extracted/templates"
+
+          if [ ! -d "$TEMPLATE_SOURCE" ]; then
+            echo "ERROR: Export template archive has unexpected structure."
+            find "$HOME/godot/templates/extracted" -maxdepth 3 -type f
+            exit 1
           fi
 
-          test -s "$TEMPLATE_DIR/android_debug.apk"
+          cp -a "$TEMPLATE_SOURCE/." "$TEMPLATE_DIR/"
 
-      - name: Locate and extract game project
+          test -s "$TEMPLATE_DIR/android_debug.apk"
+          test -s "$TEMPLATE_DIR/android_release.apk"
+
+      - name: Locate and extract game ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p build_source
+          mkdir -p "$GITHUB_WORKSPACE/build_source"
 
-          ZIP_FILE=""
+          PROJECT_ZIP=""
 
           while IFS= read -r file; do
-            if unzip -Z1 "$file" | grep -qE '(^|/)project\.godot$'; then
-              ZIP_FILE="$file"
+            if unzip -Z1 "$file" 2>/dev/null \
+              | grep -qE '(^|/)project\.godot$'; then
+              PROJECT_ZIP="$file"
               break
             fi
-          done < <(find . -maxdepth 3 -type f -iname "*.zip" \
-            ! -path "./.git/*" | sort)
+          done < <(
+            find "$GITHUB_WORKSPACE" \
+              -maxdepth 3 \
+              -type f \
+              -iname "*.zip" \
+              ! -path "*/.git/*" \
+              ! -path "*/build_source/*" \
+              | sort
+          )
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No ZIP containing project.godot was found."
-            echo "Upload your game project ZIP to the repository root."
+          if [ -z "$PROJECT_ZIP" ]; then
+            echo "ERROR: No uploaded ZIP containing project.godot was found."
+            echo "Upload your Godot project ZIP to the repository."
             exit 1
           fi
 
-          echo "Using project archive: $ZIP_FILE"
+          echo "Selected project archive: $PROJECT_ZIP"
 
-          unzip -q "$ZIP_FILE" -d build_source
+          unzip -q "$PROJECT_ZIP" \
+            -d "$GITHUB_WORKSPACE/build_source"
 
-          PROJECT_FILE="$(find build_source -type f \
-            -name project.godot | head -n 1)"
+          PROJECT_FILE="$(find "$GITHUB_WORKSPACE/build_source" \
+            -type f -name project.godot | head -n 1)"
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERROR: project.godot was not found after extraction."
+            echo "ERROR: project.godot missing after extraction."
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$PROJECT_FILE")"
 
-          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Found project: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      - name: Configure Android signing
+      - name: Configure Android debug signing
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$HOME/.android"
 
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
+          keytool -genkeypair -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
           echo "DEBUG_KEYSTORE=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
 
@@ -184,9 +218,7 @@ jobs:
 
           mkdir -p "$HOME/.config/godot"
 
-          SETTINGS="$HOME/.config/godot/editor_settings-4.tres"
-
-          cat > "$SETTINGS" <<EOF
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
@@ -205,68 +237,60 @@ jobs:
           PRESET="$PROJECT_DIR/export_presets.cfg"
 
           if [ ! -f "$PRESET" ]; then
-            echo "ERROR: export_presets.cfg is missing."
-            echo "The Godot project needs an Android export preset."
+            echo "ERROR: export_presets.cfg does not exist."
             exit 1
           fi
 
           if ! grep -q 'name="Android"' "$PRESET"; then
-            echo "ERROR: An export preset named Android was not found."
+            echo "ERROR: Android export preset not found."
             cat "$PRESET"
             exit 1
           fi
 
-          echo "Android export preset found."
-          cat "$PRESET"
+          echo "Android export preset detected."
 
-      - name: Import and validate Godot project
+      - name: Import Godot project
         shell: bash
         run: |
           set -euo pipefail
 
-          "$HOME/godot/Godot_v4.4.1-stable_linux.x86_64" \
+          "$GODOT_BIN" \
             --headless \
             --editor \
             --path "$PROJECT_DIR" \
             --import
 
-          "$HOME/godot/Godot_v4.4.1-stable_linux.x86_64" \
-            --headless \
-            --editor \
-            --path "$PROJECT_DIR" \
-            --quit
-
-      - name: Verify ADB before export
+      - name: Validate Godot project
         shell: bash
         run: |
           set -euo pipefail
 
-          adb kill-server || true
-          adb start-server
-          adb devices
-
-          adb version
-          test -f "$DEBUG_KEYSTORE"
+          "$GODOT_BIN" \
+            --headless \
+            --editor \
+            --path "$PROJECT_DIR" \
+            --quit
 
       - name: Export Android debug APK
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p output
+          mkdir -p "$GITHUB_WORKSPACE/output"
 
-          "$HOME/godot/Godot_v4.4.1-stable_linux.x86_64" \
+          "$GODOT_BIN" \
             --headless \
             --path "$PROJECT_DIR" \
-            --export-debug "Android" \
+            --export-debug \
+            "Android" \
             "$GITHUB_WORKSPACE/output/THE_LAST_BLOSSOM-debug.apk"
 
-      - name: Verify APK
+      - name: Verify exported APK
         shell: bash
         run: |
           set -euo pipefail
 
-          APK="output/THE_LAST_BLOSSOM-debug.apk"
+          APK="$GITHUB_WORKSPACE/output/THE_LAST_BLOSSOM-debug.apk"
 
           if [ ! -s "$APK" ]; then
             echo "ERROR: APK was not generated."
@@ -275,10 +299,10 @@ jobs:
 
           unzip -t "$APK"
 
-          if command -v apkanalyzer >/dev/null 2>&1; then
-            apkanalyzer manifest application-id "$APK" || true
-          fi
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" \
+            dump badging "$APK" | head -n 10
 
+          sha256sum "$APK"
           ls -lh "$APK"
 
       - name: Upload Android APK
@@ -289,11 +313,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: THE-LAST-BLOSSOM-Build-Diagnostics
+          name: THE-LAST-BLOSSOM-Build-Logs
           path: |
             build_source/
             output/
