@@ -67,18 +67,13 @@ jobs:
           # Do NOT request the obsolete 'tools' package.
           # Several build-tools versions are installed because Godot versions
           # differ on which one they look for.
-          # Godot 4.x only accepts an SDK that has cmdline-tools/latest, so
-          # "cmdline-tools;latest" is installed explicitly (the runner's
-          # default folder is cmdline-tools/16.0, which Godot does not look at).
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-            "cmdline-tools;latest" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.1" \
             "build-tools;35.0.0" \
             "build-tools;34.0.0"
 
-          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$ANDROID_HOME/platform-tools/adb"
           test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
           "$ANDROID_HOME/platform-tools/adb" version
@@ -168,6 +163,39 @@ jobs:
           test -s "$PROJECT_DIR/project.godot"
           echo "Project root: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Apply required Android project settings
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          # Godot refuses to export for Android unless:
+          #  1) ETC2/ASTC texture import is enabled (needed by the GL Compatibility renderer)
+          #  2) a project icon is set
+          # Without (1) the export fails with a blank
+          # "Cannot export project ... due to configuration errors:" message.
+          python3 - <<'PY'
+          import os, re
+          path = os.path.join(os.environ["PROJECT_DIR"], "project.godot")
+          text = open(path, encoding="utf-8").read()
+
+          def ensure(section, key, value):
+              global text
+              if re.search(r"^" + re.escape(key) + r"=", text, re.M):
+                  return
+              header = "[" + section + "]"
+              if header in text:
+                  text = text.replace(header + "\n", header + "\n" + key + "=" + value + "\n", 1)
+              else:
+                  text += "\n" + header + "\n" + key + "=" + value + "\n"
+
+          ensure("rendering", "textures/vram_compression/import_etc2_astc", "true")
+          if os.path.exists(os.path.join(os.environ["PROJECT_DIR"], "icon.svg")):
+              ensure("application", "config/icon", '"res://icon.svg"')
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+          grep -n -E "import_etc2_astc|config/icon" "$PROJECT_DIR/project.godot"
 
       - name: Write Android export preset
         shell: bash
@@ -266,7 +294,6 @@ jobs:
           ls -la "$ANDROID_HOME/cmdline-tools" || true
           ls -la "$ANDROID_HOME/build-tools" || true
           ls -la "$ANDROID_HOME/platforms" || true
-          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" || { echo "::error::cmdline-tools/latest missing"; exit 1; }
           test -x "$JAVA_HOME/bin/javac" || { echo "::error::javac not found in JAVA_HOME"; exit 1; }
           test -f "$HOME/.android/debug.keystore" || { echo "::error::debug keystore missing"; exit 1; }
           ls -la "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/" | head -n 20
