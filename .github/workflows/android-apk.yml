@@ -67,12 +67,18 @@ jobs:
           # Do NOT request the obsolete 'tools' package.
           # Several build-tools versions are installed because Godot versions
           # differ on which one they look for.
+          # Godot 4.x only accepts an SDK that has cmdline-tools/latest, so
+          # "cmdline-tools;latest" is installed explicitly (the runner's
+          # default folder is cmdline-tools/16.0, which Godot does not look at).
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "cmdline-tools;latest" \
             "platform-tools" \
             "platforms;android-35" \
+            "build-tools;35.0.1" \
             "build-tools;35.0.0" \
             "build-tools;34.0.0"
 
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$ANDROID_HOME/platform-tools/adb"
           test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
           "$ANDROID_HOME/platform-tools/adb" version
@@ -246,8 +252,24 @@ jobs:
               "export/android/debug_keystore = \"$HOME/.android/debug.keystore\"" \
               'export/android/debug_keystore_user = "androiddebugkey"' \
               'export/android/debug_keystore_pass = "android"' \
+              'export/android/shutdown_adb_on_exit = true' \
               > "$HOME/.config/godot/$f"
           done
+
+          echo "---- Godot editor settings ----"
+          cat "$HOME/.config/godot/editor_settings-4.4.tres"
+
+          echo "---- Android SDK layout check ----"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "JAVA_HOME=$JAVA_HOME"
+          ls -la "$ANDROID_HOME" || true
+          ls -la "$ANDROID_HOME/cmdline-tools" || true
+          ls -la "$ANDROID_HOME/build-tools" || true
+          ls -la "$ANDROID_HOME/platforms" || true
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" || { echo "::error::cmdline-tools/latest missing"; exit 1; }
+          test -x "$JAVA_HOME/bin/javac" || { echo "::error::javac not found in JAVA_HOME"; exit 1; }
+          test -f "$HOME/.android/debug.keystore" || { echo "::error::debug keystore missing"; exit 1; }
+          ls -la "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/" | head -n 20
 
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$HOME/.android/debug.keystore" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
